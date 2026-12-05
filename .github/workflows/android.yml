@@ -1,163 +1,210 @@
-name: Black AI - Android APK Build
+name: Black AI Android Build
 
 on:
-  push:
-    branches:
-      - main
-      - master
-    tags:
-      - 'v*'
+push:
+branches:
+- main
+- master
+tags:
+- 'v*'
 
-  pull_request:
-    branches:
-      - main
-      - master
+pull_request:
+branches:
+- main
+- master
 
-  workflow_dispatch:
+workflow_dispatch:
 
 permissions:
-  contents: read
+contents: read
 
 concurrency:
-  group: black-ai-${{ github.ref }}
-  cancel-in-progress: true
+group: black-ai-${{ github.ref }}
+cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build Black AI APK
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+build:
+name: Build Black AI APK
+runs-on: ubuntu-latest
+timeout-minutes: 60
 
-    steps:
-      # 1. Checkout
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+steps:
 
-      # 2. Java
-      - name: Setup JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
+  # 1. Checkout
+  - name: Checkout Repository
+    uses: actions/checkout@v4
 
-      # 3. Android SDK
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+  # 2. Java 17
+  - name: Setup Java 17
+    uses: actions/setup-java@v4
+    with:
+      distribution: temurin
+      java-version: '17'
 
-      # 4. Gradle
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-provider: basic
+  # 3. Android SDK
+  - name: Setup Android SDK
+    uses: android-actions/setup-android@v4
+    with:
+      packages: ''
+      accept-android-sdk-licenses: true
 
-      # 5. Environment information
-      - name: Show Build Environment
-        run: |
-          echo "Java:"
-          java -version
+  # 4. Install required Android SDK
+  - name: Install Android SDK Components
+    shell: bash
+    run: |
+      set -euo pipefail
 
-          echo "Android SDK:"
-          echo "$ANDROID_HOME"
+      echo "Accepting Android SDK licenses..."
 
-          echo "Gradle:"
-          chmod +x gradlew
-          ./gradlew --version
+      yes | sdkmanager --licenses || true
 
-      # 6. Check project structure
-      - name: Check Project Structure
-        run: |
-          test -f settings.gradle.kts
-          test -f build.gradle.kts
-          test -f app/build.gradle.kts
-          test -f gradlew
+      echo "Installing Android SDK 36..."
 
-          echo "Project structure OK"
+      for attempt in 1 2 3; do
+        if sdkmanager --install \
+          "platform-tools" \
+          "platforms;android-36" \
+          "build-tools;36.0.0"; then
+          break
+        fi
 
-      # 7. Show available tasks
-      - name: List Build Tasks
-        run: |
-          ./gradlew tasks --all --no-daemon \
-            > gradle-tasks.txt 2>&1
+        if [ "$attempt" -eq 3 ]; then
+          echo "SDK installation failed after 3 attempts"
+          exit 1
+        fi
 
-          cat gradle-tasks.txt
+        echo "Retrying SDK installation..."
+        sleep 15
+      done
 
-      # 8. Build APK
-      - name: Build F-Droid Release APK
-        run: |
-          set -o pipefail
+      sdkmanager --list_installed
 
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            --warning-mode all \
-            assembleFdroidRelease \
-            -x lintVitalFdroidRelease \
-            2>&1 | tee build.log
+  # 5. Verify SDK
+  - name: Verify Android SDK
+    run: |
+      set -e
 
-      # 9. Verify APK
-      - name: Verify APK
-        if: success()
-        run: |
-          APK_DIR="app/build/outputs/apk/Fdroid/release"
+      echo "ANDROID_HOME=$ANDROID_HOME"
 
-          if [ ! -d "$APK_DIR" ]; then
-            echo "APK directory not found!"
-            exit 1
-          fi
+      test -d "$ANDROID_HOME/platforms/android-36"
+      test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-          mkdir -p output
+      sdkmanager --version
+      adb version
 
-          find "$APK_DIR" -maxdepth 1 \
-            -type f -name "*.apk" \
-            -exec cp {} output/ \;
+      echo "Android SDK ready"
 
-          if [ -z "$(find output -name '*.apk' -print -quit)" ]; then
-            echo "No APK generated!"
-            exit 1
-          fi
+  # 6. Setup Gradle
+  - name: Setup Gradle
+    uses: gradle/actions/setup-gradle@v6
 
-          echo "APK generated successfully"
+  # 7. Check project
+  - name: Check Project Structure
+    run: |
+      set -e
 
-          ls -lh output/
+      test -f gradlew
+      test -f settings.gradle.kts
+      test -f build.gradle.kts
+      test -f app/build.gradle.kts
 
-      # 10. Verify package name
-      - name: Check Application ID
-        if: success()
-        run: |
-          APK=$(find output -name '*.apk' | head -n 1)
+      chmod +x gradlew
 
-          SDK_TOOLS=$(find "$ANDROID_HOME/build-tools" \
-            -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+      echo "Project structure verified"
 
-          "$SDK_TOOLS/apkanalyzer" manifest application-id "$APK"
+  # 8. Show environment
+  - name: Build Environment
+    run: |
+      java -version
+      ./gradlew --version
+      echo "$ANDROID_HOME"
 
-      # 11. Generate SHA256
-      - name: Generate SHA256
-        if: success()
-        run: |
-          cd output
-          sha256sum *.apk > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+  # 9. Build APK
+  - name: Build Fdroid Release
+    shell: bash
+    run: |
+      set -o pipefail
 
-      # 12. Upload APK
-      - name: Upload Black AI APK
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Black-AI-APK
-          path: output/
-          if-no-files-found: error
-          retention-days: 30
+      ./gradlew \
+        --no-daemon \
+        --stacktrace \
+        --warning-mode all \
+        assembleFdroidRelease \
+        2>&1 | tee build.log
 
-      # 13. Upload diagnostic logs
-      - name: Upload Build Diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Black-AI-Build-Logs
-          path: |
-            build.log
-            gradle-tasks.txt
-            **/build/reports/
-          if-no-files-found: ignore
-          retention-days: 7
+  # 10. Find APK
+  - name: Collect APK
+    if: success()
+    shell: bash
+    run: |
+      set -euo pipefail
+
+      mkdir -p artifacts
+
+      find app/build/outputs/apk \
+        -type f \
+        -name "*.apk" \
+        -print
+
+      APK=$(find app/build/outputs/apk \
+        -type f \
+        -name "*.apk" \
+        | head -n 1)
+
+      if [ -z "$APK" ]; then
+        echo "APK not found!"
+        exit 1
+      fi
+
+      cp "$APK" artifacts/Black-AI.apk
+
+      echo "APK collected successfully"
+
+  # 11. Verify APK
+  - name: Verify APK
+    if: success()
+    run: |
+      set -e
+
+      APK="artifacts/Black-AI.apk"
+
+      BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+
+      echo "Application ID:"
+
+      "$BUILD_TOOLS/apkanalyzer" \
+        manifest application-id "$APK"
+
+      echo "APK size:"
+      ls -lh "$APK"
+
+  # 12. Generate checksum
+  - name: Generate SHA256
+    if: success()
+    run: |
+      cd artifacts
+      sha256sum Black-AI.apk > SHA256SUMS.txt
+      cat SHA256SUMS.txt
+
+  # 13. Upload APK
+  - name: Upload APK Artifact
+    if: success()
+    uses: actions/upload-artifact@v4
+    with:
+      name: Black-AI-APK
+      path: artifacts/
+      if-no-files-found: error
+      retention-days: 30
+
+  # 14. Upload diagnostics
+  - name: Upload Build Logs
+    if: always()
+    uses: actions/upload-artifact@v4
+    with:
+      name: Black-AI-Diagnostics
+      path: |
+        build.log
+        app/build/reports/
+        build/reports/
+      if-no-files-found: ignore
+      retention-days: 7
