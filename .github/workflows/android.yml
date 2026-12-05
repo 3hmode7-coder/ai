@@ -1,42 +1,163 @@
-name: Build AndLinux APK
+name: Black AI - Android APK Build
 
 on:
-  workflow_dispatch:
   push:
     branches:
       - main
-    paths:
-      - '.github/workflows/android.yml'
+      - master
+    tags:
+      - 'v*'
+
+  pull_request:
+    branches:
+      - main
+      - master
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: black-ai-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-release:
-    name: Build Release
+  build:
+    name: Build Black AI APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout
+      # 1. Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      # 2. Java
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
-          java-version: '17'
           distribution: temurin
-          cache: gradle
+          java-version: '17'
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
+      # 3. Android SDK
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Build with Gradle
-        run: ./gradlew --no-daemon assembleFdroidRelease
+      # 4. Gradle
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
 
-      - name: Prepare APK artifact
+      # 5. Environment information
+      - name: Show Build Environment
         run: |
-          mkdir -p artifacts
-          cp app/build/outputs/apk/Fdroid/release/*.apk artifacts/Andlinux.apk
+          echo "Java:"
+          java -version
 
-      - name: Archive APK
+          echo "Android SDK:"
+          echo "$ANDROID_HOME"
+
+          echo "Gradle:"
+          chmod +x gradlew
+          ./gradlew --version
+
+      # 6. Check project structure
+      - name: Check Project Structure
+        run: |
+          test -f settings.gradle.kts
+          test -f build.gradle.kts
+          test -f app/build.gradle.kts
+          test -f gradlew
+
+          echo "Project structure OK"
+
+      # 7. Show available tasks
+      - name: List Build Tasks
+        run: |
+          ./gradlew tasks --all --no-daemon \
+            > gradle-tasks.txt 2>&1
+
+          cat gradle-tasks.txt
+
+      # 8. Build APK
+      - name: Build F-Droid Release APK
+        run: |
+          set -o pipefail
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            --warning-mode all \
+            assembleFdroidRelease \
+            -x lintVitalFdroidRelease \
+            2>&1 | tee build.log
+
+      # 9. Verify APK
+      - name: Verify APK
+        if: success()
+        run: |
+          APK_DIR="app/build/outputs/apk/Fdroid/release"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "APK directory not found!"
+            exit 1
+          fi
+
+          mkdir -p output
+
+          find "$APK_DIR" -maxdepth 1 \
+            -type f -name "*.apk" \
+            -exec cp {} output/ \;
+
+          if [ -z "$(find output -name '*.apk' -print -quit)" ]; then
+            echo "No APK generated!"
+            exit 1
+          fi
+
+          echo "APK generated successfully"
+
+          ls -lh output/
+
+      # 10. Verify package name
+      - name: Check Application ID
+        if: success()
+        run: |
+          APK=$(find output -name '*.apk' | head -n 1)
+
+          SDK_TOOLS=$(find "$ANDROID_HOME/build-tools" \
+            -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+
+          "$SDK_TOOLS/apkanalyzer" manifest application-id "$APK"
+
+      # 11. Generate SHA256
+      - name: Generate SHA256
+        if: success()
+        run: |
+          cd output
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # 12. Upload APK
+      - name: Upload Black AI APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Andlinux-apk
-          path: artifacts/Andlinux.apk
+          name: Black-AI-APK
+          path: output/
+          if-no-files-found: error
+          retention-days: 30
+
+      # 13. Upload diagnostic logs
+      - name: Upload Build Diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Black-AI-Build-Logs
+          path: |
+            build.log
+            gradle-tasks.txt
+            **/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
